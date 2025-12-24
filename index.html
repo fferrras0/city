@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>City Builder AI - Firebase Edition</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #2c3e50; color: white; }
+        #game-ui { position: absolute; top: 0; right: 0; width: 250px; height: 100%; background: rgba(0,0,0,0.8); padding: 20px; box-sizing: border-box; display: none; }
+        #login-screen { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #34495e; display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 100; }
+        canvas { background-color: #88d498; display: block; } /* لون العشب */
+        
+        .stat-box { margin-bottom: 20px; padding: 10px; background: #444; border-radius: 5px; }
+        .stat-value { font-size: 1.2em; font-weight: bold; color: #f1c40f; }
+        
+        button { width: 100%; padding: 10px; margin-bottom: 10px; cursor: pointer; border: none; border-radius: 5px; font-weight: bold; transition: 0.2s; }
+        button:hover { opacity: 0.9; transform: scale(1.02); }
+        
+        .btn-house { background-color: #27ae60; color: white; }
+        .btn-factory { background-color: #c0392b; color: white; }
+        .btn-shop { background-color: #2980b9; color: white; }
+        .btn-road { background-color: #7f8c8d; color: white; }
+        .btn-login { background-color: #e67e22; color: white; width: 200px; font-size: 1.2em; }
+        
+        .selected { border: 3px solid #f1c40f; }
+        
+        /* التنبيهات */
+        #notification { position: absolute; top: 20px; left: 50%; transform: translateX(-50%); background: rgba(231, 76, 60, 0.9); padding: 10px 20px; border-radius: 20px; display: none; pointer-events: none; }
+    </style>
+</head>
+<body>
+
+    <div id="login-screen">
+        <h1>🏗️ مدينتي الافتراضية</h1>
+        <p>قم بتسجيل الدخول لحفظ تقدمك</p>
+        <button id="google-login" class="btn-login">دخول بحساب Google</button>
+    </div>
+
+    <div id="notification">تنبيه</div>
+    
+    <div id="game-ui">
+        <h2>إحصائيات المدينة</h2>
+        <div class="stat-box">
+            <div>💰 المال: <span id="money-display" class="stat-value">1000</span></div>
+            <div>👥 السكان: <span id="pop-display" class="stat-value">0</span></div>
+            <div>😊 الرضا: <span id="happy-display" class="stat-value">100%</span></div>
+        </div>
+
+        <h3>أدوات البناء</h3>
+        <button class="btn-house" onclick="setTool(1)">🏠 منزل (100$)</button>
+        <button class="btn-factory" onclick="setTool(2)">🏭 مصنع (200$)</button>
+        <button class="btn-shop" onclick="setTool(3)">🏪 متجر (150$)</button>
+        <button class="btn-road" onclick="setTool(4)">🛣️ طريق (10$)</button>
+        <button style="background:#e74c3c" onclick="saveGame()">💾 حفظ المدينة</button>
+        
+        <p style="font-size:0.8em; color:#bbb; margin-top:20px;">
+            * المصانع تزيد المال لكن تقلل الرضا.<br>
+            * المتاجر تزيد الرضا والمال قليلاً.
+        </p>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <script type="module">
+        // استيراد المكتبات من CDN لتعمل مباشرة على GitHub Pages
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-app.js";
+        import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore.js";
+
+        // إعدادات Firebase الخاصة بك
+        const firebaseConfig = {
+          apiKey: "AIzaSyD1QA1Nnpaan9d_0Ibiadkib3YdbWtilzk",
+          authDomain: "city-120cc.firebaseapp.com",
+          projectId: "city-120cc",
+          storageBucket: "city-120cc.firebasestorage.app",
+          messagingSenderId: "667275717632",
+          appId: "1:667275717632:web:b15f5dd0307b199c5bbce5",
+          measurementId: "G-BRL31WJKJE"
+        };
+
+        // تهيئة Firebase
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const provider = new GoogleAuthProvider();
+
+        let currentUser = null;
+
+        // متغيرات اللعبة
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const tileSize = 40;
+        let grid = [];
+        let rows, cols;
+        
+        // حالة اللعبة (Economy & Stats)
+        let gameState = {
+            money: 1000,
+            population: 0,
+            happiness: 100,
+            buildings: [] // لتخزين احداثيات المباني للحسابات
+        };
+
+        let selectedTool = 1; // 1: House, 2: Factory, 3: Shop, 4: Road
+
+        // تعريف المباني وتكلفتها
+        const BUILDINGS = {
+            1: { type: 'house', cost: 100, color: '#27ae60', label: '🏠' },
+            2: { type: 'factory', cost: 200, color: '#c0392b', label: '🏭' },
+            3: { type: 'shop', cost: 150, color: '#2980b9', label: '🏪' },
+            4: { type: 'road', cost: 10, color: '#7f8c8d', label: '' }
+        };
+
+        // --- دوال تسجيل الدخول ---
+        document.getElementById('google-login').addEventListener('click', () => {
+            signInWithPopup(auth, provider).then((result) => {
+                console.log("Logged in!");
+            }).catch((error) => {
+                console.error(error);
+                alert("حدث خطأ في تسجيل الدخول: " + error.message);
+            });
+        });
+
+        onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                currentUser = user;
+                document.getElementById('login-screen').style.display = 'none';
+                document.getElementById('game-ui').style.display = 'block';
+                initGame();
+                await loadGame(); // تحميل اللعبة المحفوظة إن وجدت
+            }
+        });
+
+        // --- منطق اللعبة ---
+
+        function initGame() {
+            resizeCanvas();
+            window.addEventListener('resize', resizeCanvas);
+            
+            // تهيئة الشبكة إذا كانت فارغة
+            if(grid.length === 0) {
+                for (let r = 0; r < rows; r++) {
+                    grid[r] = [];
+                    for (let c = 0; c < cols; c++) {
+                        grid[r][c] = 0; // 0 يعني عشب فارغ
+                    }
+                }
+            }
+
+            // بدء حلقة اللعبة
+            requestAnimationFrame(gameLoop);
+            
+            // حلقة الاقتصاد (كل 3 ثواني نجمع ضرائب وأرباح)
+            setInterval(economyCycle, 3000);
+        }
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            cols = Math.ceil(canvas.width / tileSize);
+            rows = Math.ceil(canvas.height / tileSize);
+        }
+
+        function economyCycle() {
+            let income = 0;
+            gameState.buildings.forEach(b => {
+                if(b.type === 2) income += 20; // المصنع يعطي 20
+                if(b.type === 3) income += 10; // المتجر يعطي 10
+            });
+            
+            if(income > 0) {
+                gameState.money += income;
+                updateUI();
+                showNotification(`💰 تم جمع الأرباح: +${income}$`);
+            }
+        }
+
+        // الحسابات المعقدة (الرضا والتلوث)
+        function calculateMetrics() {
+            let totalHappiness = 100;
+            let pollution = 0;
+            let housingBonus = 0;
+            let popCount = 0;
+
+            gameState.buildings = []; // إعادة بناء القائمة
+
+            // الخطوة 1: تحديد مواقع المباني
+            for (let r = 0; r < rows; r++) {
+                if(!grid[r]) continue;
+                for (let c = 0; c < cols; c++) {
+                    if (grid[r][c] !== 0) {
+                        gameState.buildings.push({ r, c, type: grid[r][c] });
+                        if(grid[r][c] === 1) popCount += 5; // كل منزل يضيف 5 سكان
+                    }
+                }
+            }
+
+            // الخطوة 2: حساب التأثيرات
+            gameState.buildings.forEach(b1 => {
+                if (b1.type === 1) { // إذا كان المبنى منزل
+                    // البحث عن الجيران
+                    gameState.buildings.forEach(b2 => {
+                        if (b1 === b2) return;
+                        const dist = Math.sqrt(Math.pow(b1.r - b2.r, 2) + Math.pow(b1.c - b2.c, 2));
+
+                        // إذا كان مصنع قريب (أقل من 4 مربعات)
+                        if (b2.type === 2 && dist < 4) {
+                            pollution += 15; // تلوث عالي
+                        }
+                        // إذا كان متجر قريب (أقل من 3 مربعات)
+                        if (b2.type === 3 && dist < 3) {
+                            housingBonus += 5; // سعادة
+                        }
+                    });
+                }
+            });
+
+            gameState.population = popCount;
+            // معادلة الرضا النهائية
+            let finalHappy = 100 - pollution + housingBonus;
+            if(finalHappy > 100) finalHappy = 100;
+            if(finalHappy < 0) finalHappy = 0;
+            gameState.happiness = Math.floor(finalHappy);
+
+            updateUI();
+        }
+
+        function updateUI() {
+            document.getElementById('money-display').innerText = gameState.money;
+            document.getElementById('pop-display').innerText = gameState.population;
+            document.getElementById('happy-display').innerText = gameState.happiness + "%";
+            
+            // تغيير لون الرضا
+            const happyEl = document.getElementById('happy-display');
+            if(gameState.happiness < 40) happyEl.style.color = 'red';
+            else if(gameState.happiness < 70) happyEl.style.color = 'orange';
+            else happyEl.style.color = '#f1c40f';
+        }
+
+        // الرسم
+        function gameLoop() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // رسم الشبكة والمباني
+            for (let r = 0; r < rows; r++) {
+                if(!grid[r]) continue;
+                for (let c = 0; c < cols; c++) {
+                    const type = grid[r][c];
+                    const x = c * tileSize;
+                    const y = r * tileSize;
+
+                    // رسم الحدود
+                    ctx.strokeStyle = 'rgba(0,0,0,0.1)';
+                    ctx.strokeRect(x, y, tileSize, tileSize);
+
+                    if (type !== 0) {
+                        ctx.fillStyle = BUILDINGS[type].color;
+                        ctx.fillRect(x + 2, y + 2, tileSize - 4, tileSize - 4);
+                        
+                        // رسم الايقونة
+                        ctx.fillStyle = 'white';
+                        ctx.font = '20px Arial';
+                        ctx.textAlign = 'center';
+                        ctx.textBaseline = 'middle';
+                        ctx.fillText(BUILDINGS[type].label, x + tileSize/2, y + tileSize/2);
+                    }
+                }
+            }
+            requestAnimationFrame(gameLoop);
+        }
+
+        // التفاعل مع الماوس
+        canvas.addEventListener('mousedown', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+            
+            const c = Math.floor(x / tileSize);
+            const r = Math.floor(y / tileSize);
+
+            if (c >= 0 && c < cols && r >= 0 && r < rows) {
+                placeBuilding(r, c);
+            }
+        });
+
+        function placeBuilding(r, c) {
+            if (grid[r][c] !== 0) {
+                showNotification("المكان مشغول!");
+                return;
+            }
+
+            const building = BUILDINGS[selectedTool];
+            if (gameState.money >= building.cost) {
+                gameState.money -= building.cost;
+                grid[r][c] = selectedTool;
+                calculateMetrics(); // إعادة حساب السعادة
+                showNotification(`تم بناء ${building.type}`);
+            } else {
+                showNotification("لا يوجد مال كافٍ! 💸");
+            }
+        }
+
+        function showNotification(msg) {
+            const notif = document.getElementById('notification');
+            notif.innerText = msg;
+            notif.style.display = 'block';
+            setTimeout(() => notif.style.display = 'none', 2000);
+        }
+
+        // دوال مساعدة لربط الأزرار بـ window
+        window.setTool = (id) => {
+            selectedTool = id;
+            // تحديث ستايل الأزرار
+            document.querySelectorAll('button').forEach(b => b.classList.remove('selected'));
+            event.target.classList.add('selected');
+        };
+
+        window.saveGame = async () => {
+            if (!currentUser) return;
+            try {
+                // تحويل الشبكة إلى نص لأن Firestore يفضل البيانات المهيكلة
+                // سنخزن فقط الخلايا غير الصفرية لتوفير المساحة
+                const flatGrid = [];
+                for(let r=0; r<rows; r++) {
+                    if(!grid[r]) continue;
+                    for(let c=0; c<cols; c++) {
+                        if(grid[r][c] !== 0) {
+                            flatGrid.push({r, c, t: grid[r][c]});
+                        }
+                    }
+                }
+
+                await setDoc(doc(db, "cities", currentUser.uid), {
+                    money: gameState.money,
+                    grid: JSON.stringify(flatGrid),
+                    lastSaved: new Date()
+                });
+                showNotification("تم حفظ المدينة بنجاح! ✅");
+            } catch (e) {
+                console.error("Error adding document: ", e);
+                showNotification("فشل الحفظ ❌");
+            }
+        };
+
+        async function loadGame() {
+            if (!currentUser) return;
+            const docRef = doc(db, "cities", currentUser.uid);
+            const docSnap = await getDoc(docRef);
+
+            if (docSnap.exists()) {
+                const data = docSnap.data();
+                gameState.money = data.money;
+                
+                // استعادة الشبكة
+                if(data.grid) {
+                    const savedBuildings = JSON.parse(data.grid);
+                    // التأكد من تهيئة المصفوفة
+                    for (let r = 0; r < rows; r++) {
+                         if (!grid[r]) grid[r] = [];
+                         for (let c = 0; c < cols; c++) grid[r][c] = 0;
+                    }
+                    
+                    savedBuildings.forEach(b => {
+                        if(grid[b.r]) grid[b.r][b.c] = b.t;
+                    });
+                }
+                
+                calculateMetrics();
+                showNotification("تم استرجاع مدينتك 🏙️");
+            } else {
+                console.log("No such document!");
+            }
+        }
+    </script>
+</body>
+</html>
